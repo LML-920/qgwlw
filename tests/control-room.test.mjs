@@ -11,9 +11,10 @@ const telemetry = (await import(moduleUrl(await source('lib/telemetry.js')))).de
 const personnelSync = (await import(moduleUrl((await source('lib/personnel-sync.js')).replace("'./personnel.js'", JSON.stringify(personnelUrl))))).default;
 const mapSource = (await source('components/MineMap.vue')).split('<script>')[1].split('</script>')[0].replace(/^import .*;$/gm, '').replace('components: { AppIcon, NativeButton }', 'components: {}');
 const mineMap = (await import(moduleUrl(mapSource))).default;
+globalThis.uni = { getStorageSync() {}, setStorageSync() {} };
 function room(overrides = {}) {
-  const vm = { ...telemetry.data(), ...controlRoom.data(), ...overrides };
-  for (const mixin of [telemetry, controlRoom]) {
+  const vm = { ...telemetry.data(), ...controlRoom.data(), ...personnelSync.data(), ...overrides };
+  for (const mixin of [telemetry, controlRoom, personnelSync]) {
     for (const [key, fn] of Object.entries(mixin.methods || {})) vm[key] = fn.bind(vm);
     for (const [key, fn] of Object.entries(mixin.computed || {})) Object.defineProperty(vm, key, { get: fn.bind(vm), configurable: true });
   }
@@ -82,12 +83,75 @@ test('employee normalization prevents duplicate identities and forged device bin
   assert.equal(personnel.validAvatar('data:image/svg+xml;base64,PHN2Zz4='), false);
 });
 
-test('failed cloud save preserves editor; successful save retains fixed identity', async () => {
+test('failed cloud save preserves editor; editing the name retains the employee number', async () => {
   const vm=room();vm.editEmployee(vm.workers[0]);vm.employeeDraft.name='新姓名';
   const previous=vm.workers;vm.publishPersonnel=async()=>{throw Error('云端未保存');};
   await vm.saveEmployee();assert.equal(vm.workers,previous);assert.equal(vm.employeeEditorOpen,true);assert.match(vm.editorError,/未保存/);
   let saved;vm.publishPersonnel=async next=>{saved=next;vm.workers=next;};
   await vm.saveEmployee();assert.equal(saved[0].name,'新姓名');assert.equal(saved[0].id,'EMP-001');assert.equal(saved[0].device,'ESP32S3');assert.equal(vm.employeeEditorOpen,false);
+});
+
+test('employee number can be entered manually and changing it preserves the bound profile', async () => {
+  const vm = room({ cloudLoaded: true, cloudRevision: 1, selectedEmployeeId: 'EMP-001' });
+  vm.loadCloudEmployees = () => {};
+  vm.personnelRequest = async (_, body) => ({ ...body, revision: 2, nextId: 9 });
+  vm.editEmployee(vm.workers[0]);
+  vm.employeeDraft.id = '2';
+  await vm.saveEmployee();
+  assert.match(vm.editorError, /已被使用/);
+  assert.equal(vm.cloudRevision, 1);
+  vm.employeeDraft.id = '8';
+  await vm.saveEmployee();
+  assert.equal(vm.workers.length, 4);
+  assert.equal(vm.boundEmployee.id, 'EMP-008');
+  assert.equal(vm.selectedEmployeeId, 'EMP-008');
+  assert.equal(vm.syncProgress, 1);
+  vm.editEmployee();
+  vm.employeeDraft.id = 'emp-055';
+  vm.employeeDraft.name = '新员工';
+  await vm.saveEmployee();
+  assert.equal(vm.workers.length, 5);
+  assert.equal(vm.workers.at(-1).id, 'EMP-055');
+  assert.equal(vm.boundEmployee.id, 'EMP-008');
+  assert.equal(personnel.normalizeEmployeeId('EMP-1234567'), '');
+  assert.match(personnel.nextEmployeeId([{ id: 'EMP-999999' }], 1000000), /^EMP-\d{3,6}$/);
+});
+
+test('only a matching P4 acknowledgment completes sync and overdue versions remain pending', async () => {
+  const vm = room({
+    cloudLoaded: true, cloudRevision: 8, clockNow: 60000, cloudUpdatedAt: 10000,
+    syncAck: { revision: 7, count: 4, status: 'applied', receivedAt: new Date(59000).toISOString() }
+  });
+  assert.equal(vm.syncProgress, 1);
+  assert.match(vm.syncHint, /Wi-Fi/);
+  vm.syncAck = { ...vm.syncAck, revision: 8, count: 3 };
+  assert.equal(vm.syncProgress, 1);
+  vm.syncAck = { ...vm.syncAck, count: 4 };
+  assert.equal(vm.syncProgress, 2);
+  vm.clockNow += 46000;
+  assert.match(vm.syncLabel, /回执已过期/);
+  assert.equal(vm.syncProgress, 2);
+});
+
+test('a poll issued before an employee is saved cannot replace the saved revision', async () => {
+  const vm = room({ cloudLoaded: true, cloudRevision: 1 });
+  let finishPoll;
+  vm.personnelRequest = (query, body) => body
+    ? Promise.resolve({ ...body, revision: 2, nextId: 6 })
+    : new Promise(resolve => { finishPoll = resolve; });
+  const poll = vm.loadCloudEmployees();
+  await vm.publishPersonnel([...vm.workers, { ...vm.workers[1], id: 'EMP-005' }]);
+  finishPoll({ revision: 1, ack: { revision: 1, count: 4, status: 'applied' } });
+  await poll;
+  assert.equal(vm.cloudRevision, 2);
+  assert.equal(vm.workers.at(-1).id, 'EMP-005');
+  assert.equal(vm.syncProgress, 1);
+  vm.personnelRequest = async query => {
+    assert.equal(query, '?since=2');
+    return { revision: 2, ack: { revision: 2, count: 5, status: 'applied' } };
+  };
+  await vm.loadCloudEmployees();
+  assert.equal(vm.syncProgress, 2);
 });
 test('all employees can be deleted without recreating default identities',()=>{
   assert.deepEqual(personnel.normalizeEmployees([]),[]);const vm=room({workers:[]});assert.equal(vm.boundEmployee.id,'');assert.equal(vm.selectedEmployee.id,'');assert.deepEqual(vm.overviewWorkers,[]);

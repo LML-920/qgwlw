@@ -44,13 +44,19 @@ async function handle({ method, query = {}, authorization, body }, store, access
       if (String(doc.revision) === query.since) return reply(304,null);
       return reply(200,{...doc,employees:doc.employees.map(({avatar,...item}) => ({...item,avatarIndex:Math.max(0,Number(/worker_(\d)/.exec(avatar)?.[1] || 1)-1)}))});
     }
-    return reply(200,{...doc,ack:await store.get('ack',{type:'json'})});
+    const ack = await store.get('ack', {type:'json'});
+    if (String(doc.revision) === query.since) return reply(200, {revision:doc.revision, ack});
+    return reply(200, {...doc, ack});
   }
   if (method !== 'POST') return reply(405,{error:'不支持的操作'});
   if (query.action === 'ack') {
     if (role !== 'device') return reply(403,{error:'仅基站可确认同步'});
-    if (body.revision !== doc.revision || body.count !== doc.employees.length) return reply(409,{error:'档案版本已变化'});
-    await store.setJSON('ack',{revision:body.revision,count:body.count,receivedAt:now(),device:'P4',status:'applied'});
+    if (body?.revision !== doc.revision || body.count !== doc.employees.length) return reply(409,{error:'档案版本已变化'});
+    const previous = await store.getWithMetadata('ack', {type:'json'});
+    if (previous?.data?.revision > doc.revision) return reply(409, {error:'已有更新的基站回执'});
+    const ack = {revision:doc.revision, count:doc.employees.length, receivedAt:now(), device:'P4', status:'applied'};
+    const saved = await store.setJSON('ack', ack, previous ? {onlyIfMatch:previous.etag} : {onlyIfNew:true});
+    if (!saved.modified) return reply(409, {error:'基站回执已更新'});
     return reply(200,{ok:true});
   }
   if (role !== 'admin') return reply(403,{error:'基站不能修改员工档案'});
@@ -63,7 +69,9 @@ async function handle({ method, query = {}, authorization, body }, store, access
   if (body.revision !== doc.revision) return reply(409,{error:'另一页面已修改档案，请刷新后重试'});
   let value;
   try {value=validate(body.employees,doc);} catch(error) {return reply(400,{error:error.message});}
-  for (const item of value.employees) if (item.avatarKey && !(await store.getMetadata('photo/'+item.avatarKey))) return reply(400,{error:'照片未上传成功，请重试'});
+  const photoKeys = new Set(value.employees.map(item => item.avatarKey).filter(Boolean));
+  const photos = await Promise.all(Array.from(photoKeys, key => store.getMetadata('photo/' + key)));
+  if (photos.some(photo => !photo)) return reply(400, {error:'照片未上传成功，请重试'});
   const nextId = Math.max(doc.nextId,...value.employees.map(item=>Number(item.id.slice(4))+1));
   const next = {revision:doc.revision+1,nextId,employees:value.employees,updatedAt:now(),bindingChangedAt:value.bindingChanged?now():doc.bindingChangedAt};
   const result = await store.setJSON('registry',next,current?{onlyIfMatch:current.etag}:{onlyIfNew:true});
