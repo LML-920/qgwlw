@@ -1,6 +1,7 @@
 const { createHash, timingSafeEqual } = require('node:crypto');
 const digest = value => createHash('sha256').update(value).digest('hex');
 const reply = (status, body) => ({ status, body });
+const ACK_REFRESH_MS = 10000;
 function authenticate(header, access) {
   const hash = Buffer.from(digest(String(header || '').replace(/^Bearer /, '')));
   for (const role of ['admin', 'device']) {
@@ -27,6 +28,25 @@ function validate(input, previous) {
   const newBound = employees.find(item => item.device)?.id || '';
   return { employees, bindingChanged:oldBound !== newBound };
 }
+
+function isApplied(ack, doc) {
+  return ack?.status === 'applied' && ack.revision === doc.revision && ack.count === doc.employees.length;
+}
+
+async function recordAcknowledgment(store, doc, receivedAt, source) {
+  const previous = await store.getWithMetadata('ack', {type:'json'});
+  const ack = previous?.data;
+  if (ack?.revision > doc.revision) return false;
+
+  const elapsed = Date.parse(receivedAt) - Date.parse(ack?.receivedAt);
+  if (isApplied(ack, doc) && elapsed < ACK_REFRESH_MS) return true;
+
+  const latest = {revision:doc.revision, count:doc.employees.length, receivedAt, device:'P4', status:'applied', source};
+  const saved = await store.setJSON('ack', latest, previous ? {onlyIfMatch:previous.etag} : {onlyIfNew:true});
+  // An overlapping request may have already confirmed the same revision.
+  return saved.modified || isApplied(await store.get('ack', {type:'json'}), doc);
+}
+
 async function handle({ method, query = {}, authorization, body }, store, access, now = () => new Date().toISOString()) {
   // The competition workspace is deliberately editable without a login.
   // A supplied but invalid device token still fails, and only devices can ACK.
@@ -41,7 +61,14 @@ async function handle({ method, query = {}, authorization, body }, store, access
   const doc = current?.data || {revision:0,nextId:5,employees:[],bindingChangedAt:null};
   if (method === 'GET') {
     if (role === 'device') {
-      if (String(doc.revision) === query.since) return reply(304,null);
+      if (String(doc.revision) === query.since) {
+        // P4 sends its locally applied revision in since, including after a cached startup.
+        if (doc.revision > 0) {
+          try { await recordAcknowledgment(store, doc, now(), 'poll'); }
+          catch { console.warn('Could not record the P4 acknowledgment from its registry poll'); }
+        }
+        return reply(304, null);
+      }
       return reply(200,{...doc,employees:doc.employees.map(({avatar,...item}) => ({...item,avatarIndex:Math.max(0,Number(/worker_(\d)/.exec(avatar)?.[1] || 1)-1)}))});
     }
     const ack = await store.get('ack', {type:'json'});
@@ -52,11 +79,7 @@ async function handle({ method, query = {}, authorization, body }, store, access
   if (query.action === 'ack') {
     if (role !== 'device') return reply(403,{error:'仅基站可确认同步'});
     if (body?.revision !== doc.revision || body.count !== doc.employees.length) return reply(409,{error:'档案版本已变化'});
-    const previous = await store.getWithMetadata('ack', {type:'json'});
-    if (previous?.data?.revision > doc.revision) return reply(409, {error:'已有更新的基站回执'});
-    const ack = {revision:doc.revision, count:doc.employees.length, receivedAt:now(), device:'P4', status:'applied'};
-    const saved = await store.setJSON('ack', ack, previous ? {onlyIfMatch:previous.etag} : {onlyIfNew:true});
-    if (!saved.modified) return reply(409, {error:'基站回执已更新'});
+    if (!await recordAcknowledgment(store, doc, now(), 'post')) return reply(409, {error:'基站回执已更新'});
     return reply(200,{ok:true});
   }
   if (role !== 'admin') return reply(403,{error:'基站不能修改员工档案'});

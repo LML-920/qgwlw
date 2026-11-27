@@ -123,7 +123,8 @@ test('only a matching P4 acknowledgment completes sync and overdue versions rema
     syncAck: { revision: 7, count: 4, status: 'applied', receivedAt: new Date(59000).toISOString() }
   });
   assert.equal(vm.syncProgress, 1);
-  assert.match(vm.syncHint, /Wi-Fi/);
+  assert.match(vm.syncLabel, /等待 P4 确认版本 8/);
+  assert.match(vm.syncHint, /基站联网后会自动上报/);
   vm.syncAck = { ...vm.syncAck, revision: 8, count: 3 };
   assert.equal(vm.syncProgress, 1);
   vm.syncAck = { ...vm.syncAck, count: 4 };
@@ -131,6 +132,23 @@ test('only a matching P4 acknowledgment completes sync and overdue versions rema
   vm.clockNow += 46000;
   assert.match(vm.syncLabel, /回执已过期/);
   assert.equal(vm.syncProgress, 2);
+});
+
+test('returning to the webpage refreshes the P4 acknowledgment immediately', t => {
+  const doc = { visibilityState: 'hidden' };
+  const previousDocument = globalThis.document;
+  globalThis.document = doc;
+  t.after(() => {
+    if (previousDocument === undefined) delete globalThis.document;
+    else globalThis.document = previousDocument;
+  });
+  const vm = room();
+  const poll = t.mock.method(vm, 'loadCloudEmployees', async () => {});
+  vm.refreshVisiblePersonnel();
+  assert.equal(poll.mock.callCount(), 0);
+  doc.visibilityState = 'visible';
+  vm.refreshVisiblePersonnel();
+  assert.equal(poll.mock.callCount(), 1);
 });
 
 test('a poll issued before an employee is saved cannot replace the saved revision', async () => {

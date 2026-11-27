@@ -63,3 +63,22 @@ test('a delayed acknowledgment cannot replace one for a newer registry', async (
   assert.equal((await late).status, 409);
   assert.equal((await f.call('admin', 'GET')).body.ack.revision, 2);
 });
+
+test('P4 confirms an applied revision through its next poll even when the POST never arrives', async () => {
+  const f = fixture();
+  await f.call('admin', 'POST', { revision: 0, employees: [worker] });
+  await f.call('device', 'POST', { revision: 1, count: 1 }, { action: 'ack' });
+  await f.call('admin', 'POST', { revision: 1, employees: [{ ...worker, name: '更新姓名' }] });
+
+  assert.equal((await f.call('admin', 'GET', null, { since: '2' })).body.ack.revision, 1);
+  assert.equal((await f.call('device', 'GET', null, { since: '1' })).body.revision, 2);
+  assert.equal((await f.call('wrong', 'GET', null, { since: '2' })).status, 401);
+  assert.equal((await f.call('admin', 'GET', null, { since: '2' })).body.ack.revision, 1);
+
+  assert.equal((await f.call('device', 'GET', null, { since: '2' })).status, 304);
+  const { ack } = (await f.call('admin', 'GET', null, { since: '2' })).body;
+  assert.equal(ack.revision, 2);
+  assert.equal(ack.count, 1);
+  assert.equal(ack.status, 'applied');
+  assert.equal(ack.source, 'poll');
+});
